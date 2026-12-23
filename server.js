@@ -114,5 +114,8 @@ app.get("/check", async (req, res) => {
   res.json({ website: base, host, sslDaysLeft: ssl.daysLeft, checks });
 });
 
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log("Server running on " + PORT));
+if (require.main === module) {
+  const PORT = process.env.PORT || 3000;
+  app.listen(PORT, () => console.log("Server running on " + PORT));
+}
+module.exports = app;
