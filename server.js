@@ -8,19 +8,10 @@ app.use(cors());
 app.use(express.json());
 
 function isPrivateHost(host) {
-  return (
-    host === "localhost" ||
-    host.startsWith("127.") ||
-    host.startsWith("10.") ||
-    host.startsWith("192.168.") ||
-    host.startsWith("172.16.") ||
-    host.startsWith("172.17.") ||
-    host.startsWith("172.18.") ||
-    host.startsWith("172.19.") ||
-    host.startsWith("172.2") ||
-    host.startsWith("172.30.") ||
-    host.startsWith("172.31.")
-  );
+  return host === "localhost" || host.startsWith("127.") || host.startsWith("10.") ||
+    host.startsWith("192.168.") || host.startsWith("172.16.") || host.startsWith("172.17.") ||
+    host.startsWith("172.18.") || host.startsWith("172.19.") || host.startsWith("172.2") ||
+    host.startsWith("172.30.") || host.startsWith("172.31.");
 }
 
 async function getPage(url) {
@@ -31,9 +22,9 @@ async function getPage(url) {
       headers: { "User-Agent": "STONE-SECURITY-Scanner" }
     });
     const text = await res.text();
-    return { ok: true, status: res.status, headers: res.headers, text: text.slice(0, 5000) };
+    return { ok: true, status: res.status, headers: res.headers, text: text.slice(0, 200000), finalUrl: res.url };
   } catch (e) {
-    return { ok: false, status: 0, headers: new Headers(), text: "" };
+    return { ok: false, status: 0, headers: new Headers(), text: "", finalUrl: url };
   }
 }
 
@@ -41,77 +32,141 @@ function checkSSL(host) {
   return new Promise((resolve) => {
     const socket = tls.connect(443, host, { servername: host, timeout: 6000 }, () => {
       const cert = socket.getPeerCertificate();
+      const version = socket.getProtocol();
       socket.end();
-      if (!cert || !cert.valid_to) return resolve({ valid: false, daysLeft: null });
+      if (!cert || !cert.valid_to) return resolve({ valid: false, daysLeft: null, version });
       const daysLeft = Math.floor((new Date(cert.valid_to) - new Date()) / 86400000);
-      resolve({ valid: daysLeft > 0, daysLeft });
+      resolve({ valid: daysLeft > 0, daysLeft, version });
     });
-    socket.on("error", () => resolve({ valid: false, daysLeft: null }));
-    socket.on("timeout", () => { socket.destroy(); resolve({ valid: false, daysLeft: null }); });
+    socket.on("error", () => resolve({ valid: false, daysLeft: null, version: null }));
+    socket.on("timeout", () => { socket.destroy(); resolve({ valid: false, daysLeft: null, version: null }); });
   });
 }
 
-app.get("/", (req, res) => {
-  res.send("STONE SECURITY Server is running");
-});
+app.get("/", (req, res) => res.send("STONE SECURITY Server is running"));
 
 app.get("/check", async (req, res) => {
   let raw = (req.query.url || "").trim();
   if (!raw) return res.json({ error: "Enter the link" });
   if (!raw.startsWith("http")) raw = "https://" + raw;
-
   let url;
   try { url = new URL(raw); } catch (e) { return res.json({ error: "Wrong link" }); }
-
   const host = url.hostname.toLowerCase();
   if (isPrivateHost(host)) return res.json({ error: "This website cannot be checked" });
-
   const base = url.origin;
+  const isHttps = url.protocol === "https:";
+
   const page = await getPage(base);
   const h = page.headers;
+  const html = page.text.toLowerCase();
 
-  const envFile = await getPage(base + "/.env");
-  const gitFile = await getPage(base + "/.git/HEAD");
-  const robots = await getPage(base + "/robots.txt");
-  const sitemap = await getPage(base + "/sitemap.xml");
+  const [envFile, gitFile, robots, sitemap, backup, apiDocs, errorPage] = await Promise.all([
+    getPage(base + "/.env"),
+    getPage(base + "/.git/HEAD"),
+    getPage(base + "/robots.txt"),
+    getPage(base + "/sitemap.xml"),
+    getPage(base + "/backup.zip"),
+    getPage(base + "/api/docs"),
+    getPage(base + "/stone-security-test-page-404")
+  ]);
 
-  let spf = false, dmarc = false;
+  let spf = false, dmarc = false, dkim = false, dnssec = false, domainAgeDays = null;
+  try { spf = (await dns.resolveTxt(host)).flat().join(" ").includes("v=spf1"); } catch (e) {}
+  try { dmarc = (await dns.resolveTxt("_dmarc." + host)).flat().join(" ").includes("v=DMARC1"); } catch (e) {}
+  for (const sel of ["google", "default", "selector1", "selector2", "k1"]) {
+    try {
+      const t = (await dns.resolveTxt(sel + "._domainkey." + host)).flat().join(" ");
+      if (t.includes("v=DKIM1") || t.includes("p=")) { dkim = true; break; }
+    } catch (e) {}
+  }
   try {
-    const txt = await dns.resolveTxt(host);
-    spf = txt.flat().join(" ").includes("v=spf1");
+    const r = await fetch("https://dns.google/resolve?name=" + host + "&type=A&do=1", { signal: AbortSignal.timeout(6000) });
+    const j = await r.json();
+    dnssec = j.AD === true;
   } catch (e) {}
   try {
-    const txt = await dns.resolveTxt("_dmarc." + host);
-    dmarc = txt.flat().join(" ").includes("v=DMARC1");
+    const r = await fetch("https://rdap.org/domain/" + host, { signal: AbortSignal.timeout(6000) });
+    const j = await r.json();
+    const reg = (j.events || []).find(e => e.eventAction === "registration");
+    if (reg) domainAgeDays = Math.floor((Date.now() - new Date(reg.eventDate)) / 86400000);
   } catch (e) {}
 
-  const ssl = url.protocol === "https:" ? await checkSSL(host) : { valid: false, daysLeft: null };
+  const ssl = isHttps ? await checkSSL(host) : { valid: false, daysLeft: null, version: null };
   const cookie = h.get("set-cookie") || "";
+  const csp = h.get("content-security-policy") || "";
 
-  function result(name, status) { return { name, status }; }
+  const hasAt = raw.includes("@");
+  const hasIP = /\d+\.\d+\.\d+\.\d+/.test(host);
+  const hasDash = host.includes("-");
+  const triple = /(.)\1\1/.test(host);
+  const fakeBrand = /goooogle|goggle|gooogle|facebok|amazom/.test(host);
+  const phishing = hasAt || fakeBrand || hasIP;
+  const suspicious = /free|login|secure|verify|price|1000/.test(host);
+  const externalLinks = (html.match(/href="https?:\/\//g) || []).length;
+  const hasLogin = html.includes("login") || html.includes("sign in");
+  const hasPassword = html.includes('type="password"') || html.includes("type='password'");
+  const mixed = isHttps && html.includes('src="http://');
+  const redirected = page.finalUrl && new URL(page.finalUrl).hostname.toLowerCase() !== host;
+
   const S = "SECURE", C = "CHECK", R = "RISK";
+  const result = (name, status) => ({ name, status });
 
   const checks = [
-    result("HTTPS Check", url.protocol === "https:" ? S : R),
+    result("HTTPS Check", isHttps ? S : R),
+    result("Phishing Check", phishing ? R : S),
+    result("Dash Typosquat Check", hasDash ? C : S),
+    result("Typosquat Domain Check", triple || fakeBrand || hasAt ? R : S),
+    result("Long URL Attack Check", raw.length > 75 ? R : S),
+    result("Subdomain Attack Check", host.split(".").length > 3 ? R : S),
+    result("IP-Based URL Check", hasIP ? R : S),
+    result("Short Link Check", host.length < 10 ? C : S),
+    result("Double Slash Check", raw.indexOf("//", 8) > -1 ? C : S),
+    result("Port Check", /:8080|:8000/.test(raw) ? R : S),
     result("SSL Valid Check", ssl.valid ? S : R),
-    result("SSL Certificate Expiring", ssl.daysLeft === null ? C : ssl.daysLeft > 30 ? S : ssl.daysLeft > 0 ? C : R),
-    result("Security Headers Basic Check",
-      h.get("x-frame-options") && h.get("x-content-type-options") ? S : R),
-    result("XSS Protection Check", h.get("content-security-policy") ? S : C),
+    result("Domain Age Check", domainAgeDays === null ? C : domainAgeDays > 180 ? S : R),
+    result("Suspicious Words Check", suspicious ? R : S),
+    result("Multiple Dots Check", (host.match(/\./g) || []).length > 3 ? R : S),
+    result("Numbers in Domain Check", /[0-9]/.test(host) ? C : S),
+    result("Homograph Check", host.includes("_") || /xn--/.test(host) ? R : S),
+    result("Redirect Check", redirected ? C : S),
+    result("Login Page Check", hasLogin && !isHttps ? R : S),
+    result("Password Form Check", hasPassword && !isHttps ? R : hasPassword ? S : C),
+    result("Popup Check", html.includes("window.open") ? C : S),
+    result("Ads Check", /googlesyndication|doubleclick/.test(html) ? C : S),
+    result("External Links Check", externalLinks > 50 ? C : S),
+    result("Image Links Check", html.includes("<img") ? S : C),
+    result("Contact Page Check", html.includes("contact") ? S : C),
+    result("Privacy Policy Check", html.includes("privacy") ? S : C),
+    result("Terms Page Check", html.includes("terms") ? S : C),
+    result("Social Links Check", /facebook\.com|instagram\.com|linkedin\.com|twitter\.com|x\.com/.test(html) ? S : C),
+    result("Copyright Check", html.includes("copyright") || html.includes("©") ? S : C),
+    result("Sitemap Check", sitemap.status === 200 ? S : C),
+    result("Robots.txt Check", robots.status === 200 ? S : C),
+    result("Security Headers Basic Check", h.get("x-frame-options") && h.get("x-content-type-options") ? S : R),
+    result("XSS Protection Check", csp ? S : C),
+    result("DNSSEC Missing", dnssec ? S : C),
     result("SPF Record Missing", spf ? S : R),
+    result("DKIM Missing", dkim ? S : C),
     result("DMARC Policy Missing", dmarc ? S : R),
+    result("Mixed Content", mixed ? R : S),
+    result("Weak TLS Version", ssl.version === "TLSv1.2" || ssl.version === "TLSv1.3" ? S : ssl.version ? R : C),
+    result("SSL Certificate Expiring", ssl.daysLeft === null ? C : ssl.daysLeft > 30 ? S : ssl.daysLeft > 0 ? C : R),
+    result("Directory Listing Enabled", html.includes("index of /") ? R : S),
     result("Exposed .env File", envFile.status === 200 && envFile.text.includes("=") ? R : S),
     result("Exposed Git Repository", gitFile.status === 200 && gitFile.text.includes("ref:") ? R : S),
-    result("Directory Listing Enabled", page.text.toLowerCase().includes("index of /") ? R : S),
+    result("Backup Files Exposed", backup.status === 200 ? R : S),
     result("Server Information Disclosure", h.get("server") ? C : S),
+    result("Error Message Information Leak", /stack trace|sql syntax|exception in/.test(errorPage.text.toLowerCase()) ? R : S),
     result("Cookie Secure Flag Missing", !cookie ? C : cookie.toLowerCase().includes("secure") ? S : R),
     result("Cookie HttpOnly Missing", !cookie ? C : cookie.toLowerCase().includes("httponly") ? S : R),
     result("Cookie SameSite Missing", !cookie ? C : cookie.toLowerCase().includes("samesite") ? S : C),
-    result("Robots.txt Check", robots.status === 200 ? S : C),
-    result("Sitemap Check", sitemap.status === 200 ? S : C)
+    result("Subresource Integrity Missing", html.includes("integrity=") ? S : C),
+    result("Weak Cache Control", h.get("cache-control") ? S : C),
+    result("API Documentation Exposure", apiDocs.status === 200 && /swagger|openapi/.test(apiDocs.text.toLowerCase()) ? R : S),
+    result("Rate Limiting Missing", C)
   ];
 
-  res.json({ website: base, host, sslDaysLeft: ssl.daysLeft, checks });
+  res.json({ website: base, host, sslDaysLeft: ssl.daysLeft, domainAgeDays, checks });
 });
 
 if (require.main === module) {
