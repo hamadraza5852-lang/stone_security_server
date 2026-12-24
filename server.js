@@ -1,11 +1,11 @@
-const express = require("express");
+const 【entity-express¦canonical_name=express】 = require("【entity-express¦canonical_name=express】");
 const cors = require("cors");
 const dns = require("dns").promises;
 const tls = require("tls");
 
-const app = express();
+const app = 【entity-express¦canonical_name=express】();
 app.use(cors());
-app.use(express.json());
+app.use(【entity-express¦canonical_name=express】.json());
 
 function isPrivateHost(host) {
   return host === "localhost" || host.startsWith("127.") || host.startsWith("10.") ||
@@ -23,6 +23,20 @@ async function getPage(url) {
     });
     const text = await res.text();
     return { ok: true, status: res.status, headers: res.headers, text: text.slice(0, 200000), finalUrl: res.url };
+  } catch (e) {
+    return { ok: false, status: 0, headers: new Headers(), text: "", finalUrl: url };
+  }
+}
+
+async function getPageFast(url) {
+  try {
+    const res = await fetch(url, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(3000),
+      headers: { "User-Agent": "STONE-SECURITY-Scanner" }
+    });
+    const text = await res.text();
+    return { ok: true, status: res.status, headers: res.headers, text: text.slice(0, 50000), finalUrl: res.url };
   } catch (e) {
     return { ok: false, status: 0, headers: new Headers(), text: "", finalUrl: url };
   }
@@ -70,7 +84,28 @@ app.get("/check", async (req, res) => {
     getPage(base + "/stone-security-test-page-404")
   ]);
 
+  const [
+    adminPage, configFile, databaseFile, logFile, phpInfo, serverStatus, uploadFolder, testPage,
+    wpLogin, wpAuthor, wpXmlrpc, wpReadme, wpUploads, wpPlugins
+  ] = await Promise.all([
+    getPageFast(base + "/admin"),
+    getPageFast(base + "/config.php.bak"),
+    getPageFast(base + "/database.sql"),
+    getPageFast(base + "/error.log"),
+    getPageFast(base + "/phpinfo.php"),
+    getPageFast(base + "/server-status"),
+    getPageFast(base + "/uploads/"),
+    getPageFast(base + "/test.php"),
+    getPageFast(base + "/wp-login.php"),
+    getPageFast(base + "/?author=1"),
+    getPageFast(base + "/xmlrpc.php"),
+    getPageFast(base + "/readme.html"),
+    getPageFast(base + "/wp-content/uploads/"),
+    getPageFast(base + "/wp-content/plugins/")
+  ]);
+
   let spf = false, dmarc = false, dkim = false, dnssec = false, domainAgeDays = null;
+  let hasMx = false, hasCaa = false, cnameList = [];
   try { spf = (await dns.resolveTxt(host)).flat().join(" ").includes("v=spf1"); } catch (e) {}
   try { dmarc = (await dns.resolveTxt("_dmarc." + host)).flat().join(" ").includes("v=DMARC1"); } catch (e) {}
   for (const sel of ["google", "default", "selector1", "selector2", "k1"]) {
@@ -79,6 +114,9 @@ app.get("/check", async (req, res) => {
       if (t.includes("v=DKIM1") || t.includes("p=")) { dkim = true; break; }
     } catch (e) {}
   }
+  try { hasMx = (await dns.resolveMx(host)).length > 0; } catch (e) {}
+  try { hasCaa = (await dns.resolveCaa(host)).length > 0; } catch (e) {}
+  try { cnameList = await dns.resolveCname(host); } catch (e) {}
   try {
     const r = await fetch("https://dns.google/resolve?name=" + host + "&type=A&do=1", { signal: AbortSignal.timeout(6000) });
     const j = await r.json();
@@ -108,8 +146,15 @@ app.get("/check", async (req, res) => {
   const mixed = isHttps && html.includes('src="http://');
   const redirected = page.finalUrl && new URL(page.finalUrl).hostname.toLowerCase() !== host;
 
+  const isWordPress = html.includes("wp-content") || html.includes("wp-includes") ||
+    wpLogin.text.toLowerCase().includes("wordpress");
+  const wpVersion = /name=["']generator["'][^>]*wordpress\s*[0-9]/i.test(page.text);
+  const takeoverServices = /github\.io|herokuapp\.com|azurewebsites\.net|cloudfront\.net|s3\.amazonaws\.com|netlify\.app|vercel\.app/;
+  const takeoverRisk = cnameList.some(c => takeoverServices.test(c.toLowerCase())) && page.status === 404;
+
   const S = "SECURE", C = "CHECK", R = "RISK";
   const result = (name, status) => ({ name, status });
+  const low = (p) => p.text.toLowerCase();
 
   const checks = [
     result("HTTPS Check", isHttps ? S : R),
@@ -163,13 +208,33 @@ app.get("/check", async (req, res) => {
     result("Subresource Integrity Missing", html.includes("integrity=") ? S : C),
     result("Weak Cache Control", h.get("cache-control") ? S : C),
     result("API Documentation Exposure", apiDocs.status === 200 && /swagger|openapi/.test(apiDocs.text.toLowerCase()) ? R : S),
-        result("HSTS Header Check", h.get("strict-transport-security") ? S : R),
+    result("HSTS Header Check", h.get("strict-transport-security") ? S : R),
     result("X-Frame-Options Check", h.get("x-frame-options") ? S : R),
     result("X-Content-Type-Options Check", h.get("x-content-type-options") ? S : R),
     result("Referrer Policy Check", h.get("referrer-policy") ? S : C),
     result("Permissions Policy Check", h.get("permissions-policy") ? S : C),
     result("Content Security Policy Check", csp ? S : C),
-    result("Rate Limiting Missing", C)
+    result("Rate Limiting Missing", C),
+    result("Admin Page Exposed", adminPage.status === 200 && /password|admin|login/.test(low(adminPage)) ? C : S),
+    result("Config File Exposed", configFile.status === 200 && /db_|database|password|<\?php/.test(low(configFile)) ? R : S),
+    result("Database File Exposed", databaseFile.status === 200 && /create table|insert into|mysql dump/.test(low(databaseFile)) ? R : S),
+    result("Log File Exposed", logFile.status === 200 && /error|warning|fatal|stack trace/.test(low(logFile)) ? R : S),
+    result("PHP Info Exposed", phpInfo.status === 200 && low(phpInfo).includes("php version") ? R : S),
+    result("Server Status Page Exposed", serverStatus.status === 200 && low(serverStatus).includes("apache server status") ? R : S),
+    result("Upload Folder Exposed", uploadFolder.status === 200 && low(uploadFolder).includes("index of") ? R : S),
+    result("Test Page Exposed", testPage.status === 200 && /php version|phpinfo|test page/.test(low(testPage)) ? R : S),
+    result("WordPress Detected", isWordPress ? C : S),
+    result("WordPress Version Exposed", !isWordPress ? S : wpVersion ? R : S),
+    result("WordPress Login Page Exposed", !isWordPress ? S : wpLogin.status === 200 ? C : S),
+    result("WordPress User Enumeration", !isWordPress ? S : wpAuthor.status >= 300 && wpAuthor.status < 400 ? R : C),
+    result("WordPress XML-RPC Enabled", !isWordPress ? S : wpXmlrpc.status === 200 && low(wpXmlrpc).includes("xml-rpc") ? R : S),
+    result("WordPress Readme Exposed", !isWordPress ? S : wpReadme.status === 200 && low(wpReadme).includes("wordpress") ? R : S),
+    result("WordPress Uploads Listing", !isWordPress ? S : wpUploads.status === 200 && low(wpUploads).includes("index of") ? R : S),
+    result("WordPress Plugin Folder Exposed", !isWordPress ? S : wpPlugins.status === 200 && low(wpPlugins).includes("index of") ? R : S),
+    result("MX Record Missing", hasMx ? S : C),
+    result("CAA Record Missing", hasCaa ? S : C),
+    result("Subdomain Takeover Risk", takeoverRisk ? R : cnameList.length ? C : S),
+    result("Email Spoofing Risk", spf && dmarc ? S : R)
   ];
 
   res.json({ website: base, host, sslDaysLeft: ssl.daysLeft, domainAgeDays, checks });
