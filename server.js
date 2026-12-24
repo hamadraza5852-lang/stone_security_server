@@ -278,6 +278,54 @@ app.get("/check", async (req, res) => {
 
   res.json({ website: base, host, sslDaysLeft: ssl.daysLeft, domainAgeDays, checks });
 });
+app.get("/verify-site", async (req, res) => {
+  try {
+    let raw = String(req.query.url || "").trim();
+    const code = String(req.query.code || "").trim();
+    if (!raw || !code) {
+      return res.json({ ok: false, error: "url and code required" });
+    }
+    if (!raw.startsWith("http")) raw = "https://" + raw;
+    const u = new URL(raw);
+    const host = u.hostname.toLowerCase();
+    if (isPrivateHost(host)) {
+      return res.json({ ok: false, error: "private host not allowed" });
+    }
+    const base = "https://" + host;
+    async function getText(url) {
+      try {
+        const c = new AbortController();
+        setTimeout(() => c.abort(), 8000);
+        const r = await fetch(url, {
+          signal: c.signal,
+          headers: { "User-Agent": "STONE-SECURITY-Verify/1.0" }
+        });
+        if (!r.ok) return "";
+        return await r.text();
+      } catch (e) {
+        return "";
+      }
+    }
+    const fileText = await getText(base + "/stone-security.txt");
+    if (fileText.includes(code)) {
+      return res.json({ ok: true, method: "file", website: base });
+    }
+    const homeText = await getText(base + "/");
+    if (homeText.includes(code)) {
+      return res.json({ ok: true, method: "meta", website: base });
+    }
+    try {
+      const txtRecords = await dns.resolveTxt(host);
+      const allTxt = txtRecords.map((parts) => parts.join("")).join(" ");
+      if (allTxt.includes(code)) {
+        return res.json({ ok: true, method: "dns", website: base });
+      }
+    } catch (e) {}
+    return res.json({ ok: false, error: "code not found" });
+  } catch (e) {
+    return res.json({ ok: false, error: "verify failed" });
+  }
+});
 
 if (require.main === module) {
   const PORT = process.env.PORT || 3000;
