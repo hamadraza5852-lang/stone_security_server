@@ -1,11 +1,11 @@
-const 【entity-express¦canonical_name=express】 = require("【entity-express¦canonical_name=express】");
+const express = require("express");
 const cors = require("cors");
 const dns = require("dns").promises;
 const tls = require("tls");
 
-const app = 【entity-express¦canonical_name=express】();
+const app = express();
 app.use(cors());
-app.use(【entity-express¦canonical_name=express】.json());
+app.use(express.json());
 
 function isPrivateHost(host) {
   return host === "localhost" || host.startsWith("127.") || host.startsWith("10.") ||
@@ -86,7 +86,8 @@ app.get("/check", async (req, res) => {
 
   const [
     adminPage, configFile, databaseFile, logFile, phpInfo, serverStatus, uploadFolder, testPage,
-    wpLogin, wpAuthor, wpXmlrpc, wpReadme, wpUploads, wpPlugins
+    wpLogin, wpAuthor, wpXmlrpc, wpReadme, wpUploads, wpPlugins,
+    httpPage, dsStore, openRedirect, securityTxt
   ] = await Promise.all([
     getPageFast(base + "/admin"),
     getPageFast(base + "/config.php.bak"),
@@ -101,7 +102,11 @@ app.get("/check", async (req, res) => {
     getPageFast(base + "/xmlrpc.php"),
     getPageFast(base + "/readme.html"),
     getPageFast(base + "/wp-content/uploads/"),
-    getPageFast(base + "/wp-content/plugins/")
+    getPageFast(base + "/wp-content/plugins/"),
+    getPageFast("http://" + host),
+    getPageFast(base + "/.DS_Store"),
+    getPageFast(base + "/?next=https://example.com"),
+    getPageFast(base + "/.well-known/security.txt")
   ]);
 
   let spf = false, dmarc = false, dkim = false, dnssec = false, domainAgeDays = null;
@@ -151,6 +156,18 @@ app.get("/check", async (req, res) => {
   const wpVersion = /name=["']generator["'][^>]*wordpress\s*[0-9]/i.test(page.text);
   const takeoverServices = /github\.io|herokuapp\.com|azurewebsites\.net|cloudfront\.net|s3\.amazonaws\.com|netlify\.app|vercel\.app/;
   const takeoverRisk = cnameList.some(c => takeoverServices.test(c.toLowerCase())) && page.status === 404;
+
+  const hsts = (h.get("strict-transport-security") || "").toLowerCase();
+  const httpLocation = (httpPage.headers.get("location") || "").toLowerCase();
+  const httpRedirects = httpLocation.startsWith("https://");
+  const corsHeader = h.get("access-control-allow-origin") || "";
+  const serverHeader = h.get("server") || "";
+  const robotsText = robots.text.toLowerCase();
+  const redirectLocation = (openRedirect.headers.get("location") || "").toLowerCase();
+  const jqueryMatch = html.match(/jquery[-.](\d+)\.(\d+)\.(\d+)/);
+  const jqueryOld = jqueryMatch && (Number(jqueryMatch[1]) < 3 || (Number(jqueryMatch[1]) === 3 && Number(jqueryMatch[2]) < 5));
+  const externalScripts = (html.match(/<script[^>]+src=["']https?:\/\//g) || []).length;
+  const scriptsWithSri = (html.match(/<script[^>]+integrity=/g) || []).length;
 
   const S = "SECURE", C = "CHECK", R = "RISK";
   const result = (name, status) => ({ name, status });
@@ -234,7 +251,29 @@ app.get("/check", async (req, res) => {
     result("MX Record Missing", hasMx ? S : C),
     result("CAA Record Missing", hasCaa ? S : C),
     result("Subdomain Takeover Risk", takeoverRisk ? R : cnameList.length ? C : S),
-    result("Email Spoofing Risk", spf && dmarc ? S : R)
+    result("Email Spoofing Risk", spf && dmarc ? S : R),
+    result("HTTP to HTTPS Redirect Missing", httpRedirects ? S : httpPage.status === 200 ? R : C),
+    result("HSTS Preload Missing", hsts.includes("preload") ? S : C),
+    result("Clickjacking Frame Protection Missing", h.get("x-frame-options") || csp.toLowerCase().includes("frame-ancestors") ? S : R),
+    result("CORS Wildcard Exposure", corsHeader === "*" ? R : S),
+    result("Server Version Exposed", /[0-9]/.test(serverHeader) ? R : S),
+    result("X-Powered-By Exposed", h.get("x-powered-by") ? R : S),
+    result("DS Store File Exposed", dsStore.status === 200 && dsStore.text.includes("Bud1") ? R : S),
+    result("Robots Sensitive Path Exposed", /disallow:\s*\/(admin|backup|private|config)/.test(robotsText) ? C : S),
+    result("Open Redirect Risk", redirectLocation.includes("example.com") ? R : S),
+    result("Insecure Form Action", /<form[^>]+action=["']http:\/\//.test(html) ? R : S),
+    result("Password Form GET Method", hasPassword && /<form[^>]+method=["']get["']/.test(html) ? R : S),
+    result("Password Autocomplete Enabled", hasPassword && /autocomplete=["']on["']/.test(html) ? C : S),
+    result("External Script Without SRI", externalScripts > 0 && scriptsWithSri === 0 ? C : S),
+    result("Outdated jQuery Version", jqueryOld ? R : S),
+    result("Meta Generator Exposed", /name=["']generator["']/.test(html) ? C : S),
+    result("Email Address Exposed", /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/.test(html) ? C : S),
+    result("Internal IP Exposed in Page", /(192\.168\.|10\.\d+\.|172\.(1[6-9]|2\d|3[01])\.)/.test(html) ? R : S),
+    result("API Key Pattern Exposed", /akia[0-9a-z]{16}|sk-[a-z0-9]{20,}|api[_-]?key\s*[:=]/.test(html) ? R : S),
+    result("Private Key Exposed in Page", html.includes("begin private key") || html.includes("begin rsa private key") ? R : S),
+    result("Debug Mode Enabled", /debug\s*[:=]\s*true|ignition|whoops, looks like something went wrong/.test(html) ? R : S),
+    result("Source Map Exposed", html.includes(".js.map") || html.includes("sourcemappingurl") ? C : S),
+    result(".well-known Security.txt Missing", securityTxt.status === 200 && low(securityTxt).includes("contact:") ? S : C)
   ];
 
   res.json({ website: base, host, sslDaysLeft: ssl.daysLeft, domainAgeDays, checks });
