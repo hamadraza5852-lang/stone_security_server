@@ -163,6 +163,12 @@ app.get("/check", async (req, res) => {
     result("Subresource Integrity Missing", html.includes("integrity=") ? S : C),
     result("Weak Cache Control", h.get("cache-control") ? S : C),
     result("API Documentation Exposure", apiDocs.status === 200 && /swagger|openapi/.test(apiDocs.text.toLowerCase()) ? R : S),
+        result("HSTS Header Check", h.get("strict-transport-security") ? S : R),
+    result("X-Frame-Options Check", h.get("x-frame-options") ? S : R),
+    result("X-Content-Type-Options Check", h.get("x-content-type-options") ? S : R),
+    result("Referrer Policy Check", h.get("referrer-policy") ? S : C),
+    result("Permissions Policy Check", h.get("permissions-policy") ? S : C),
+    result("Content Security Policy Check", csp ? S : C),
     result("Rate Limiting Missing", C)
   ];
 
