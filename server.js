@@ -97,7 +97,7 @@ app.get("/check", async (req, res) => {
   const [
     adminPage, configFile, databaseFile, logFile, phpInfo, serverStatus, uploadFolder, testPage,
     wpLogin, wpAuthor, wpXmlrpc, wpReadme, wpUploads, wpPlugins,
-    httpPage, dsStore, openRedirect, securityTxt
+    httpPage, dsStore, openRedirect, securityTxt, contactPage, contactUsPage
   ] = await Promise.all([
     getPageFast(base + "/admin"),
     getPageFast(base + "/config.php.bak"),
@@ -116,7 +116,9 @@ app.get("/check", async (req, res) => {
     getPage("http://" + host),
     getPageFast(base + "/.DS_Store"),
     getPageFast(base + "/?next=https://example.com"),
-    getPageFast(base + "/.well-known/security.txt")
+    getPageFast(base + "/.well-known/security.txt"),
+    getPageFast(base + "/contact"),
+    getPageFast(base + "/contact-us")
   ]);
 
   let spf = false, dmarc = false, dkim = false, dnssec = false, domainAgeDays = null;
@@ -163,7 +165,15 @@ app.get("/check", async (req, res) => {
   const mixed = isHttps && html.includes('src="http://');
   const redirected = page.finalUrl && new URL(page.finalUrl).hostname.toLowerCase() !== host;
   const shortener = /^(bit\.ly|tinyurl\.com|t\.co|goo\.gl|ow\.ly|is\.gd|buff\.ly|rebrand\.ly)$/.test(host);
-  const rateLimit = h.get("x-ratelimit-limit") || h.get("ratelimit-limit") || h.get("retry-after") || h.get("x-rate-limit-limit");
+  const rateLimit = h.get("x-ratelimit-limit") || h.get("ratelimit-limit") || h.get("retry-after") || h.get("x-rate-limit-limit") || h.get("cf-ray");
+
+  const hasAds = /googlesyndication|doubleclick|adsbygoogle|adservice|taboola|outbrain/.test(html);
+  const hasHttpImage = /<img[^>]+src=["']http:\/\//.test(html);
+  const hasContact = contactPage.status === 200 || contactUsPage.status === 200 ||
+    /href=["'][^"']*contact/.test(html) || html.includes("contact us");
+  const hasSocial = /facebook\.com|instagram\.com|twitter\.com|x\.com|linkedin\.com|youtube\.com|tiktok\.com/.test(html);
+  const hasCopyright = html.includes("copyright") || page.text.includes("©") || html.includes("&copy;");
+  const hasSecurityTxt = securityTxt.status === 200 && securityTxt.text.toLowerCase().includes("contact");
 
   const isWordPress = html.includes("wp-content") || html.includes("wp-includes") ||
     wpLogin.text.toLowerCase().includes("wordpress");
@@ -207,14 +217,14 @@ app.get("/check", async (req, res) => {
     result("Login Page Check", hasLogin && !isHttps ? R : S),
     result("Password Form Check", hasPassword && !isHttps ? R : S),
     result("Popup Check", html.includes("window.open") ? R : S),
-    result("Ads Check", S),
+    result("Ads Check", hasAds ? R : S),
     result("External Links Check", externalLinks > 100 ? R : S),
-    result("Image Links Check", S),
-    result("Contact Page Check", S),
+    result("Image Links Check", hasHttpImage ? R : S),
+    result("Contact Page Check", hasContact ? S : R),
     result("Privacy Policy Check", html.includes("privacy") ? S : R),
     result("Terms Page Check", html.includes("terms") ? S : R),
-    result("Social Links Check", S),
-    result("Copyright Check", S),
+    result("Social Links Check", hasSocial ? S : R),
+    result("Copyright Check", hasCopyright ? S : R),
     result("Sitemap Check", sitemap.status === 200 ? S : R),
     result("Robots.txt Check", robots.status === 200 ? S : R),
     result("Security Headers Basic Check", h.get("x-frame-options") && h.get("x-content-type-options") ? S : R),
@@ -238,7 +248,7 @@ app.get("/check", async (req, res) => {
     result("Subresource Integrity Missing", externalScripts === 0 || scriptsWithSri > 0 ? S : R),
     result("Weak Cache Control", h.get("cache-control") ? S : R),
     result("API Documentation Exposure", apiDocs.status === 200 && /swagger|openapi/.test(apiDocs.text.toLowerCase()) ? R : S),
-    result("Rate Limiting Missing", S),
+    result("Rate Limiting Missing", rateLimit ? S : R),
     result("HSTS Header Check", h.get("strict-transport-security") ? S : R),
     result("X-Frame-Options Check", h.get("x-frame-options") ? S : R),
     result("X-Content-Type-Options Check", h.get("x-content-type-options") ? S : R),
@@ -286,7 +296,7 @@ app.get("/check", async (req, res) => {
     result("Private Key Exposed in Page", html.includes("begin private key") || html.includes("begin rsa private key") ? R : S),
     result("Debug Mode Enabled", /debug\s*[:=]\s*true|ignition|whoops, looks like something went wrong/.test(html) ? R : S),
     result("Source Map Exposed", html.includes(".js.map") || html.includes("sourcemappingurl") ? R : S),
-    result(".well-known Security.txt Missing", S)
+    result(".well-known Security.txt Missing", hasSecurityTxt ? S : R)
   ];
 
   res.json({ website: base, host, sslDaysLeft: ssl.daysLeft, domainAgeDays, checks });
