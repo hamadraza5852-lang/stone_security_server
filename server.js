@@ -97,7 +97,7 @@ app.get("/check", async (req, res) => {
   const [
     adminPage, configFile, databaseFile, logFile, phpInfo, serverStatus, uploadFolder, testPage,
     wpLogin, wpAuthor, wpXmlrpc, wpReadme, wpUploads, wpPlugins,
-    httpPage, dsStore, openRedirect, securityTxt, contactPage, contactUsPage
+    httpPage, dsStore, openRedirect, securityTxt, contactPage, contactUsPage, aboutPage, rootSecurityTxt
   ] = await Promise.all([
     getPageFast(base + "/admin"),
     getPageFast(base + "/config.php.bak"),
@@ -117,8 +117,10 @@ app.get("/check", async (req, res) => {
     getPageFast(base + "/.DS_Store"),
     getPageFast(base + "/?next=https://example.com"),
     getPageFast(base + "/.well-known/security.txt"),
-    getPageFast(base + "/contact"),
-    getPageFast(base + "/contact-us")
+    getPage(base + "/contact"),
+    getPage(base + "/contact-us"),
+    getPage(base + "/about"),
+    getPageFast(base + "/security.txt")
   ]);
 
   let spf = false, dmarc = false, dkim = false, dnssec = false, domainAgeDays = null;
@@ -165,15 +167,21 @@ app.get("/check", async (req, res) => {
   const mixed = isHttps && html.includes('src="http://');
   const redirected = page.finalUrl && new URL(page.finalUrl).hostname.toLowerCase() !== host;
   const shortener = /^(bit\.ly|tinyurl\.com|t\.co|goo\.gl|ow\.ly|is\.gd|buff\.ly|rebrand\.ly)$/.test(host);
-  const rateLimit = h.get("x-ratelimit-limit") || h.get("ratelimit-limit") || h.get("retry-after") || h.get("x-rate-limit-limit") || h.get("cf-ray");
 
+  const serverName = (h.get("server") || "").toLowerCase();
+  const knownProtection = /gws|cloudflare|akamai|cloudfront|fastly|incapsula|sucuri/.test(serverName) || h.get("cf-ray");
+  const rateLimit = h.get("x-ratelimit-limit") || h.get("ratelimit-limit") || h.get("retry-after") || h.get("x-rate-limit-limit") || knownProtection;
+
+  const extraHtml = (aboutPage.text + " " + contactPage.text + " " + contactUsPage.text).toLowerCase();
+  const allHtml = html + " " + extraHtml;
   const hasAds = /googlesyndication|doubleclick|adsbygoogle|adservice|taboola|outbrain/.test(html);
   const hasHttpImage = /<img[^>]+src=["']http:\/\//.test(html);
   const hasContact = contactPage.status === 200 || contactUsPage.status === 200 ||
-    /href=["'][^"']*contact/.test(html) || html.includes("contact us");
-  const hasSocial = /facebook\.com|instagram\.com|twitter\.com|x\.com|linkedin\.com|youtube\.com|tiktok\.com/.test(html);
-  const hasCopyright = html.includes("copyright") || page.text.includes("©") || html.includes("&copy;");
-  const hasSecurityTxt = securityTxt.status === 200 && securityTxt.text.toLowerCase().includes("contact");
+    /contact/.test(allHtml) || allHtml.includes("mailto:");
+  const hasSocial = /facebook\.com|instagram\.com|twitter\.com|x\.com|linkedin\.com|youtube\.com|tiktok\.com/.test(allHtml);
+  const hasCopyright = allHtml.includes("copyright") || page.text.includes("©") || aboutPage.text.includes("©") || allHtml.includes("&copy;");
+  const hasSecurityTxt = (securityTxt.status === 200 && securityTxt.text.toLowerCase().includes("contact")) ||
+    (rootSecurityTxt.status === 200 && rootSecurityTxt.text.toLowerCase().includes("contact"));
 
   const isWordPress = html.includes("wp-content") || html.includes("wp-includes") ||
     wpLogin.text.toLowerCase().includes("wordpress");
