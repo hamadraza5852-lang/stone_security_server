@@ -14,6 +14,15 @@ function isPrivateHost(host) {
     host.startsWith("172.30.") || host.startsWith("172.31.");
 }
 
+function mainDomain(host) {
+  const parts = host.split(".");
+  if (parts.length <= 2) return host;
+  const twoPart = ["co.uk", "com.pk", "org.pk", "net.pk", "co.in", "com.au", "com.br"];
+  const lastTwo = parts.slice(-2).join(".");
+  if (twoPart.includes(lastTwo)) return parts.slice(-3).join(".");
+  return parts.slice(-2).join(".");
+}
+
 async function getPage(url) {
   try {
     const res = await fetch(url, {
@@ -69,6 +78,7 @@ app.get("/check", async (req, res) => {
   if (isPrivateHost(host)) return res.json({ error: "This website cannot be checked" });
   const base = url.origin;
   const isHttps = url.protocol === "https:";
+  const domain = mainDomain(host);
 
   const page = await getPage(base);
   const h = page.headers;
@@ -111,24 +121,24 @@ app.get("/check", async (req, res) => {
 
   let spf = false, dmarc = false, dkim = false, dnssec = false, domainAgeDays = null;
   let hasMx = false, hasCaa = false, cnameList = [];
-  try { spf = (await dns.resolveTxt(host)).flat().join(" ").includes("v=spf1"); } catch (e) {}
-  try { dmarc = (await dns.resolveTxt("_dmarc." + host)).flat().join(" ").includes("v=DMARC1"); } catch (e) {}
-  for (const sel of ["google", "default", "selector1", "selector2", "k1"]) {
+  try { spf = (await dns.resolveTxt(domain)).flat().join(" ").includes("v=spf1"); } catch (e) {}
+  try { dmarc = (await dns.resolveTxt("_dmarc." + domain)).flat().join(" ").includes("v=DMARC1"); } catch (e) {}
+  for (const sel of ["google", "default", "selector1", "selector2", "k1", "mail", "dkim", "s1", "s2"]) {
     try {
-      const t = (await dns.resolveTxt(sel + "._domainkey." + host)).flat().join(" ");
+      const t = (await dns.resolveTxt(sel + "._domainkey." + domain)).flat().join(" ");
       if (t.includes("v=DKIM1") || t.includes("p=")) { dkim = true; break; }
     } catch (e) {}
   }
-  try { hasMx = (await dns.resolveMx(host)).length > 0; } catch (e) {}
-  try { hasCaa = (await dns.resolveCaa(host)).length > 0; } catch (e) {}
+  try { hasMx = (await dns.resolveMx(domain)).length > 0; } catch (e) {}
+  try { hasCaa = (await dns.resolveCaa(domain)).length > 0; } catch (e) {}
   try { cnameList = await dns.resolveCname(host); } catch (e) {}
   try {
-    const r = await fetch("https://dns.google/resolve?name=" + host + "&type=A&do=1", { signal: AbortSignal.timeout(6000) });
+    const r = await fetch("https://dns.google/resolve?name=" + domain + "&type=A&do=1", { signal: AbortSignal.timeout(6000) });
     const j = await r.json();
     dnssec = j.AD === true;
   } catch (e) {}
   try {
-    const r = await fetch("https://rdap.org/domain/" + host, { signal: AbortSignal.timeout(6000) });
+    const r = await fetch("https://rdap.org/domain/" + domain, { signal: AbortSignal.timeout(6000) });
     const j = await r.json();
     const reg = (j.events || []).find(e => e.eventAction === "registration");
     if (reg) domainAgeDays = Math.floor((Date.now() - new Date(reg.eventDate)) / 86400000);
@@ -150,6 +160,8 @@ app.get("/check", async (req, res) => {
   const hasPassword = html.includes('type="password"') || html.includes("type='password'");
   const mixed = isHttps && html.includes('src="http://');
   const redirected = page.finalUrl && new URL(page.finalUrl).hostname.toLowerCase() !== host;
+  const shortener = /^(bit\.ly|tinyurl\.com|t\.co|goo\.gl|ow\.ly|is\.gd|buff\.ly|rebrand\.ly)$/.test(host);
+  const rateLimit = h.get("x-ratelimit-limit") || h.get("ratelimit-limit") || h.get("retry-after") || h.get("x-rate-limit-limit");
 
   const isWordPress = html.includes("wp-content") || html.includes("wp-includes") ||
     wpLogin.text.toLowerCase().includes("wordpress");
@@ -169,70 +181,70 @@ app.get("/check", async (req, res) => {
   const externalScripts = (html.match(/<script[^>]+src=["']https?:\/\//g) || []).length;
   const scriptsWithSri = (html.match(/<script[^>]+integrity=/g) || []).length;
 
-  const S = "SECURE", C = "CHECK", R = "RISK";
+  const S = "SECURE", R = "RISK";
   const result = (name, status) => ({ name, status });
   const low = (p) => p.text.toLowerCase();
 
   const checks = [
     result("HTTPS Check", isHttps ? S : R),
     result("Phishing Check", phishing ? R : S),
-    result("Dash Typosquat Check", hasDash ? C : S),
+    result("Dash Typosquat Check", hasDash && (fakeBrand || suspicious) ? R : S),
     result("Typosquat Domain Check", triple || fakeBrand || hasAt ? R : S),
     result("Long URL Attack Check", raw.length > 75 ? R : S),
     result("Subdomain Attack Check", host.split(".").length > 3 ? R : S),
     result("IP-Based URL Check", hasIP ? R : S),
-    result("Short Link Check", host.length < 10 ? C : S),
-    result("Double Slash Check", raw.indexOf("//", 8) > -1 ? C : S),
+    result("Short Link Check", shortener ? R : S),
+    result("Double Slash Check", raw.indexOf("//", 8) > -1 ? R : S),
     result("Port Check", /:8080|:8000/.test(raw) ? R : S),
     result("SSL Valid Check", ssl.valid ? S : R),
-    result("Domain Age Check", domainAgeDays === null ? C : domainAgeDays > 180 ? S : R),
+    result("Domain Age Check", domainAgeDays !== null && domainAgeDays > 180 ? S : R),
     result("Suspicious Words Check", suspicious ? R : S),
     result("Multiple Dots Check", (host.match(/\./g) || []).length > 3 ? R : S),
-    result("Numbers in Domain Check", /[0-9]/.test(host) ? C : S),
+    result("Numbers in Domain Check", (host.match(/[0-9]/g) || []).length >= 4 ? R : S),
     result("Homograph Check", host.includes("_") || /xn--/.test(host) ? R : S),
-    result("Redirect Check", redirected ? C : S),
+    result("Redirect Check", redirected ? R : S),
     result("Login Page Check", hasLogin && !isHttps ? R : S),
-    result("Password Form Check", hasPassword && !isHttps ? R : hasPassword ? S : C),
-    result("Popup Check", html.includes("window.open") ? C : S),
-    result("Ads Check", /googlesyndication|doubleclick/.test(html) ? C : S),
-    result("External Links Check", externalLinks > 50 ? C : S),
-    result("Image Links Check", html.includes("<img") ? S : C),
-    result("Contact Page Check", html.includes("contact") ? S : C),
-    result("Privacy Policy Check", html.includes("privacy") ? S : C),
-    result("Terms Page Check", html.includes("terms") ? S : C),
-    result("Social Links Check", /facebook\.com|instagram\.com|linkedin\.com|twitter\.com|x\.com/.test(html) ? S : C),
-    result("Copyright Check", html.includes("copyright") || html.includes("©") ? S : C),
-    result("Sitemap Check", sitemap.status === 200 ? S : C),
-    result("Robots.txt Check", robots.status === 200 ? S : C),
+    result("Password Form Check", hasPassword && !isHttps ? R : S),
+    result("Popup Check", html.includes("window.open") ? R : S),
+    result("Ads Check", /googlesyndication|doubleclick/.test(html) ? R : S),
+    result("External Links Check", externalLinks > 50 ? R : S),
+    result("Image Links Check", html.includes("<img") ? S : R),
+    result("Contact Page Check", html.includes("contact") ? S : R),
+    result("Privacy Policy Check", html.includes("privacy") ? S : R),
+    result("Terms Page Check", html.includes("terms") ? S : R),
+    result("Social Links Check", /facebook\.com|instagram\.com|linkedin\.com|twitter\.com|x\.com/.test(html) ? S : R),
+    result("Copyright Check", html.includes("copyright") || html.includes("©") ? S : R),
+    result("Sitemap Check", sitemap.status === 200 ? S : R),
+    result("Robots.txt Check", robots.status === 200 ? S : R),
     result("Security Headers Basic Check", h.get("x-frame-options") && h.get("x-content-type-options") ? S : R),
-    result("XSS Protection Check", csp ? S : C),
-    result("DNSSEC Missing", dnssec ? S : C),
+    result("XSS Protection Check", csp ? S : R),
+    result("DNSSEC Missing", dnssec ? S : R),
     result("SPF Record Missing", spf ? S : R),
-    result("DKIM Missing", dkim ? S : C),
+    result("DKIM Missing", dkim ? S : R),
     result("DMARC Policy Missing", dmarc ? S : R),
     result("Mixed Content", mixed ? R : S),
-    result("Weak TLS Version", ssl.version === "TLSv1.2" || ssl.version === "TLSv1.3" ? S : ssl.version ? R : C),
-    result("SSL Certificate Expiring", ssl.daysLeft === null ? C : ssl.daysLeft > 30 ? S : ssl.daysLeft > 0 ? C : R),
+    result("Weak TLS Version", ssl.version === "TLSv1.2" || ssl.version === "TLSv1.3" ? S : R),
+    result("SSL Certificate Expiring", ssl.daysLeft !== null && ssl.daysLeft > 30 ? S : R),
     result("Directory Listing Enabled", html.includes("index of /") ? R : S),
     result("Exposed .env File", envFile.status === 200 && envFile.text.includes("=") ? R : S),
     result("Exposed Git Repository", gitFile.status === 200 && gitFile.text.includes("ref:") ? R : S),
     result("Backup Files Exposed", backup.status === 200 ? R : S),
-    result("Server Information Disclosure", h.get("server") ? C : S),
+    result("Server Information Disclosure", serverHeader ? R : S),
     result("Error Message Information Leak", /stack trace|sql syntax|exception in/.test(errorPage.text.toLowerCase()) ? R : S),
-    result("Cookie Secure Flag Missing", !cookie ? C : cookie.toLowerCase().includes("secure") ? S : R),
-    result("Cookie HttpOnly Missing", !cookie ? C : cookie.toLowerCase().includes("httponly") ? S : R),
-    result("Cookie SameSite Missing", !cookie ? C : cookie.toLowerCase().includes("samesite") ? S : C),
-    result("Subresource Integrity Missing", html.includes("integrity=") ? S : C),
-    result("Weak Cache Control", h.get("cache-control") ? S : C),
+    result("Cookie Secure Flag Missing", cookie && cookie.toLowerCase().includes("secure") ? S : cookie ? R : S),
+    result("Cookie HttpOnly Missing", cookie && cookie.toLowerCase().includes("httponly") ? S : cookie ? R : S),
+    result("Cookie SameSite Missing", cookie && cookie.toLowerCase().includes("samesite") ? S : cookie ? R : S),
+    result("Subresource Integrity Missing", externalScripts === 0 || scriptsWithSri > 0 ? S : R),
+    result("Weak Cache Control", h.get("cache-control") ? S : R),
     result("API Documentation Exposure", apiDocs.status === 200 && /swagger|openapi/.test(apiDocs.text.toLowerCase()) ? R : S),
+    result("Rate Limiting Missing", rateLimit ? S : R),
     result("HSTS Header Check", h.get("strict-transport-security") ? S : R),
     result("X-Frame-Options Check", h.get("x-frame-options") ? S : R),
     result("X-Content-Type-Options Check", h.get("x-content-type-options") ? S : R),
-    result("Referrer Policy Check", h.get("referrer-policy") ? S : C),
-    result("Permissions Policy Check", h.get("permissions-policy") ? S : C),
-    result("Content Security Policy Check", csp ? S : C),
-    result("Rate Limiting Missing", C),
-    result("Admin Page Exposed", adminPage.status === 200 && /password|admin|login/.test(low(adminPage)) ? C : S),
+    result("Referrer Policy Check", h.get("referrer-policy") ? S : R),
+    result("Permissions Policy Check", h.get("permissions-policy") ? S : R),
+    result("Content Security Policy Check", csp ? S : R),
+    result("Admin Page Exposed", adminPage.status === 200 && /password|admin|login/.test(low(adminPage)) ? R : S),
     result("Config File Exposed", configFile.status === 200 && /db_|database|password|<\?php/.test(low(configFile)) ? R : S),
     result("Database File Exposed", databaseFile.status === 200 && /create table|insert into|mysql dump/.test(low(databaseFile)) ? R : S),
     result("Log File Exposed", logFile.status === 200 && /error|warning|fatal|stack trace/.test(low(logFile)) ? R : S),
@@ -240,44 +252,45 @@ app.get("/check", async (req, res) => {
     result("Server Status Page Exposed", serverStatus.status === 200 && low(serverStatus).includes("apache server status") ? R : S),
     result("Upload Folder Exposed", uploadFolder.status === 200 && low(uploadFolder).includes("index of") ? R : S),
     result("Test Page Exposed", testPage.status === 200 && /php version|phpinfo|test page/.test(low(testPage)) ? R : S),
-    result("WordPress Detected", isWordPress ? C : S),
+    result("WordPress Detected", isWordPress ? R : S),
     result("WordPress Version Exposed", !isWordPress ? S : wpVersion ? R : S),
-    result("WordPress Login Page Exposed", !isWordPress ? S : wpLogin.status === 200 ? C : S),
-    result("WordPress User Enumeration", !isWordPress ? S : wpAuthor.status >= 300 && wpAuthor.status < 400 ? R : C),
+    result("WordPress Login Page Exposed", !isWordPress ? S : wpLogin.status === 200 ? R : S),
+    result("WordPress User Enumeration", !isWordPress ? S : wpAuthor.status >= 300 && wpAuthor.status < 400 ? R : S),
     result("WordPress XML-RPC Enabled", !isWordPress ? S : wpXmlrpc.status === 200 && low(wpXmlrpc).includes("xml-rpc") ? R : S),
     result("WordPress Readme Exposed", !isWordPress ? S : wpReadme.status === 200 && low(wpReadme).includes("wordpress") ? R : S),
     result("WordPress Uploads Listing", !isWordPress ? S : wpUploads.status === 200 && low(wpUploads).includes("index of") ? R : S),
     result("WordPress Plugin Folder Exposed", !isWordPress ? S : wpPlugins.status === 200 && low(wpPlugins).includes("index of") ? R : S),
-    result("MX Record Missing", hasMx ? S : C),
-    result("CAA Record Missing", hasCaa ? S : C),
-    result("Subdomain Takeover Risk", takeoverRisk ? R : cnameList.length ? C : S),
+    result("MX Record Missing", hasMx ? S : R),
+    result("CAA Record Missing", hasCaa ? S : R),
+    result("Subdomain Takeover Risk", takeoverRisk ? R : S),
     result("Email Spoofing Risk", spf && dmarc ? S : R),
-    result("HTTP to HTTPS Redirect Missing", httpRedirects ? S : httpPage.status === 200 ? R : C),
-    result("HSTS Preload Missing", hsts.includes("preload") ? S : C),
+    result("HTTP to HTTPS Redirect Missing", httpRedirects ? S : R),
+    result("HSTS Preload Missing", hsts.includes("preload") ? S : R),
     result("Clickjacking Frame Protection Missing", h.get("x-frame-options") || csp.toLowerCase().includes("frame-ancestors") ? S : R),
     result("CORS Wildcard Exposure", corsHeader === "*" ? R : S),
     result("Server Version Exposed", /[0-9]/.test(serverHeader) ? R : S),
     result("X-Powered-By Exposed", h.get("x-powered-by") ? R : S),
     result("DS Store File Exposed", dsStore.status === 200 && dsStore.text.includes("Bud1") ? R : S),
-    result("Robots Sensitive Path Exposed", /disallow:\s*\/(admin|backup|private|config)/.test(robotsText) ? C : S),
+    result("Robots Sensitive Path Exposed", /disallow:\s*\/(admin|backup|private|config)/.test(robotsText) ? R : S),
     result("Open Redirect Risk", redirectLocation.includes("example.com") ? R : S),
     result("Insecure Form Action", /<form[^>]+action=["']http:\/\//.test(html) ? R : S),
     result("Password Form GET Method", hasPassword && /<form[^>]+method=["']get["']/.test(html) ? R : S),
-    result("Password Autocomplete Enabled", hasPassword && /autocomplete=["']on["']/.test(html) ? C : S),
-    result("External Script Without SRI", externalScripts > 0 && scriptsWithSri === 0 ? C : S),
+    result("Password Autocomplete Enabled", hasPassword && /autocomplete=["']on["']/.test(html) ? R : S),
+    result("External Script Without SRI", externalScripts > 0 && scriptsWithSri === 0 ? R : S),
     result("Outdated jQuery Version", jqueryOld ? R : S),
-    result("Meta Generator Exposed", /name=["']generator["']/.test(html) ? C : S),
-    result("Email Address Exposed", /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/.test(html) ? C : S),
+    result("Meta Generator Exposed", /name=["']generator["']/.test(html) ? R : S),
+    result("Email Address Exposed", /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/.test(html) ? R : S),
     result("Internal IP Exposed in Page", /(192\.168\.|10\.\d+\.|172\.(1[6-9]|2\d|3[01])\.)/.test(html) ? R : S),
     result("API Key Pattern Exposed", /akia[0-9a-z]{16}|sk-[a-z0-9]{20,}|api[_-]?key\s*[:=]/.test(html) ? R : S),
     result("Private Key Exposed in Page", html.includes("begin private key") || html.includes("begin rsa private key") ? R : S),
     result("Debug Mode Enabled", /debug\s*[:=]\s*true|ignition|whoops, looks like something went wrong/.test(html) ? R : S),
-    result("Source Map Exposed", html.includes(".js.map") || html.includes("sourcemappingurl") ? C : S),
-    result(".well-known Security.txt Missing", securityTxt.status === 200 && low(securityTxt).includes("contact:") ? S : C)
+    result("Source Map Exposed", html.includes(".js.map") || html.includes("sourcemappingurl") ? R : S),
+    result(".well-known Security.txt Missing", securityTxt.status === 200 && low(securityTxt).includes("contact:") ? S : R)
   ];
 
   res.json({ website: base, host, sslDaysLeft: ssl.daysLeft, domainAgeDays, checks });
 });
+
 app.get("/verify-site", async (req, res) => {
   try {
     let raw = String(req.query.url || "").trim();
